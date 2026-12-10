@@ -4,6 +4,20 @@ All notable changes to **SystemRDL Pro** are documented here. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the
 project uses [SemVer](https://semver.org/).
 
+## [0.31.3] — 2026-12-10
+
+Pairs with **systemrdl-lsp 0.23.2**.
+
+### Fixed
+
+- The Memory Map keeps the last usable tree when compilation fails and updates
+  automatically once the source is fixed. If the first compile fails, the
+  viewer points to the Problems panel.
+- An elaboration error in one address map leaves other valid address maps
+  available. Saving a fix to a watched include refreshes open dependencies.
+- Open Memory Map panels reconnect and refresh after the language server
+  restarts.
+
 ## [0.31.2] — 2026-11-22
 
 Bumps the language server to **systemrdl-lsp 0.23.1**.
