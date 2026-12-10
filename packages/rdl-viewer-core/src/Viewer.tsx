@@ -15,7 +15,7 @@ type Selection =
 
 export function Viewer({ transport }: Props) {
   const [tree, setTree] = useState<ElaboratedTree | null>(null);
-  const [activeRoot, setActiveRoot] = useState(0);
+  const [activeRootName, setActiveRootName] = useState<string | null>(null);
   const [selection, setSelection] = useState<Selection>(null);
   const [filter, setFilter] = useState('');
   const filterTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -51,6 +51,7 @@ export function Viewer({ transport }: Props) {
   }, [transport]);
 
   const roots = tree?.roots ?? [];
+  const activeRoot = Math.max(0, roots.findIndex(candidate => candidate.name === activeRootName));
   const root = roots[activeRoot];
 
   const lineIndex = useMemo(() => {
@@ -90,7 +91,7 @@ export function Viewer({ transport }: Props) {
       const result = lineIndex.get(line0b);
       if (!result) return;
       if (result.kind === 'tab' && activeRoot !== result.index) {
-        setActiveRoot(result.index);
+        setActiveRootName(tree.roots[result.index].name);
         setSelection(null);
         const first = findFirstReg(tree.roots[result.index], [tree.roots[result.index].name]);
         if (first) setSelection({ kind: 'reg', key: first.key });
@@ -349,7 +350,7 @@ export function Viewer({ transport }: Props) {
   const activeSource = foundReg?.reg.source ?? foundMem?.mem.source
     ?? foundAddrmap?.addrmap.source ?? null;
   const stillElaboratingFirstPass =
-    !tree || (tree.version === 0 && (tree.roots ?? []).length === 0);
+    !tree || (tree.version === 0 && !tree.stale && roots.length === 0);
   if (loadError && !tree) {
     return (
       <div className="rdl-viewer">
@@ -374,13 +375,26 @@ export function Viewer({ transport }: Props) {
       </div>
     );
   }
+  if (roots.length === 0) {
+    return (
+      <div className="rdl-viewer">
+        <div className="rdl-empty" role="status">
+          <p>{isElaborating
+            ? 'Building the memory map…'
+            : tree.stale
+              ? 'Memory map unavailable. See the Problems panel for SystemRDL errors.'
+              : 'No address maps in this file.'}</p>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="rdl-viewer">
       {tree.stale && (
         <div className="rdl-stale-bar">
           <span>⚠</span>
-          <span>Errors detected — see Problems panel · viewer may show last good or pre-error state</span>
+          <span>SystemRDL errors detected. The memory map may be incomplete or out of date. See Problems for details.</span>
         </div>
       )}
       {isElaborating && (
@@ -404,7 +418,7 @@ export function Viewer({ transport }: Props) {
             ].filter(Boolean).join(' · ')}
             onClick={() => {
               if (i !== activeRoot) {
-                setActiveRoot(i);
+                setActiveRootName(r.name);
                 setSelection(null);
                 const first = findFirstReg(roots[i], [roots[i].name]);
                 if (first) setSelection({ kind: 'reg', key: first.key });

@@ -152,6 +152,9 @@ async def handle_elaborated_tree(state: ServerState, params: Any) -> dict[str, A
     if since_version is not None and since_version == cached.version:
         return _unchanged_envelope(cached.version)
 
+    if not cached.roots:
+        return _serialize_root([], stale=uri in state.stale_uris, version=cached.version)
+
     # In-memory fast path: same-version re-fetch returns the memoized dict.
     if cached.serialized is not None:
         return cached.serialized

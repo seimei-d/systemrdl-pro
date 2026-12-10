@@ -5,6 +5,7 @@ import {
   CloseAction,
   ErrorAction,
   LanguageClient,
+  State,
   type LanguageClientOptions,
   type ServerOptions,
 } from 'vscode-languageclient/node';
@@ -18,6 +19,7 @@ import type {
 } from './types/elaborated-tree.generated';
 
 let client: LanguageClient | undefined;
+let serverSession = 0;
 // Resolves once `client.start()` has succeeded. The webview-panel
 // deserializer awaits this so it doesn't race the LSP boot — without
 // it a panel restored on Reload Window arrives before the LSP is up
@@ -37,6 +39,8 @@ type PanelEntry = {
   panel: vscode.WebviewPanel;
   uri: string;
   lastTree?: ElaboratedTree;
+  treeSession?: number;
+  viewerVersion?: number;
   // per-panel cursor-sync state. Pre-T4-B these were
   // module-globals — with two panels open (multi-root, Decision 3C),
   // a reveal in panel A would suppress the next cursor sync for
@@ -267,17 +271,19 @@ async function startServer(context: vscode.ExtensionContext): Promise<void> {
     options: { env: { ...process.env } },
   };
 
+  clientLifecycleDisposable?.dispose();
+  if (clientLifecycleDisposable) {
+    const index = context.subscriptions.indexOf(clientLifecycleDisposable);
+    if (index >= 0) context.subscriptions.splice(index, 1);
+  }
+
+  const watcher = vscode.workspace.createFileSystemWatcher('**/*.rdl');
   const clientOptions: LanguageClientOptions = {
     documentSelector: [{ scheme: 'file', language: 'systemrdl-pro' }],
     outputChannel,
     synchronize: {
       configurationSection: 'systemrdl-pro',
-      // capture the watcher into the lifecycle aggregate so
-      // it gets disposed on restart / deactivate. The
-      // LanguageClientOptions.synchronize handoff doesn't guarantee
-      // disposal — every restart used to mint a fresh watcher and
-      // leak the prior file-descriptor handle.
-      fileEvents: lspFileWatcher = vscode.workspace.createFileSystemWatcher('**/*.rdl'),
+      fileEvents: watcher,
     },
     errorHandler: {
       error: (err, msg, count) => {
@@ -305,7 +311,7 @@ async function startServer(context: vscode.ExtensionContext): Promise<void> {
     },
   };
 
-  client = new LanguageClient(
+  const languageClient = client = new LanguageClient(
     'systemrdl-pro',
     'SystemRDL Pro',
     serverOptions,
@@ -327,86 +333,68 @@ async function startServer(context: vscode.ExtensionContext): Promise<void> {
     clear: () => {},
   });
 
-  // each call to startServer (initial + every restartServer)
-  // used to push a NEW `{ dispose: () => client?.stop() }` into
-  // context.subscriptions WITHOUT removing the previous one, AND
-  // register a fresh set of `client.onNotification` handlers. After N
-  // restarts the extension would call client.stop() N+1 times on
-  // shutdown (some throwing because the client was already stopped)
-  // and fire each push notification N×refreshMemoryMap. Track the
-  // current per-startServer disposable in a module-level variable
-  // and dispose the OLD one before pushing the new one. The
-  // notification handlers use vscode-languageclient's Disposable
-  // return value, which we collect into the same disposable so they
-  // unhook automatically on stop.
-  if (clientLifecycleDisposable) {
-    clientLifecycleDisposable.dispose();
-    clientLifecycleDisposable = undefined;
-  }
-  // dispose the prior file watcher (if any) before
-  // LanguageClient takes ownership of the new one. Without this,
-  // every restart leaks the previous watcher's fd/inotify handle.
-  if (lspFileWatcher) {
-    try { lspFileWatcher.dispose(); } catch { /* ignore */ }
-    lspFileWatcher = undefined;
-  }
-  const lifecycleDisposables: vscode.Disposable[] = [];
-  const lifecycleAggregate: vscode.Disposable = {
+  const lifecycleDisposables: vscode.Disposable[] = [watcher];
+  clientLifecycleDisposable = {
     dispose: () => {
-      while (lifecycleDisposables.length) {
-        const d = lifecycleDisposables.pop()!;
-        try { d.dispose(); } catch { /* ignore */ }
-      }
-      try { client?.stop(); } catch { /* ignore */ }
+      for (const disposable of lifecycleDisposables.splice(0)) disposable.dispose();
     },
   };
-  clientLifecycleDisposable = lifecycleAggregate;
-  context.subscriptions.push(lifecycleAggregate);
+  context.subscriptions.push(clientLifecycleDisposable);
 
+  lifecycleDisposables.push(languageClient.onDidChangeState(({ newState }) => {
+    if (newState === State.Running) {
+      for (const uri of memoryMapPanels.keys()) void refreshMemoryMap(uri);
+    } else {
+      serverSession++;
+      for (const entry of memoryMapPanels.values()) {
+        safePostTo(entry, { type: 'elaborating', state: false });
+      }
+    }
+  }));
+
+  // Server-pushed "tree changed" — metadata-only payload (uri + version).
+  // refreshMemoryMap fetches the body only if our cached version is older.
+  // Skip when no panel is open for that URI — no point re-fetching a tree
+  // nobody is rendering.
+  lifecycleDisposables.push(
+    languageClient.onNotification('rdl/elaboratedTreeChanged', (params: { uri: string; version: number }) => {
+      if (!params || typeof params.uri !== 'string') return;
+      const entry = memoryMapPanels.get(params.uri);
+      if (!entry) return;
+      // If we already have this exact version, the request would round-trip
+      // for no benefit; skip even the request.
+      if (entry.treeSession === serverSession && entry.lastTree?.version === params.version) return;
+      refreshMemoryMap(params.uri).catch(err =>
+        outputChannel?.warn(`refresh on push failed: ${err}`),
+      );
+    }),
+  );
+
+  // Re-elaborate started/finished — drives the viewer's "re-elaborating"
+  // banner so the user knows the LSP is working on a fresh tree while the
+  // existing one stays interactive. Fired only when the LSP actually runs
+  // a full pass (the buffer-equality skip in _full_pass_async never fires
+  // these), so the banner doesn't blink on no-op didChanges.
+  lifecycleDisposables.push(
+    languageClient.onNotification('rdl/elaborationStarted', (params: { uri: string }) => {
+      if (!params || typeof params.uri !== 'string') return;
+      const entry = memoryMapPanels.get(params.uri);
+      if (!entry) return;
+      safePostTo(entry, { type: 'elaborating', state: true });
+    }),
+  );
+  lifecycleDisposables.push(
+    languageClient.onNotification('rdl/elaborationFinished', (params: { uri: string }) => {
+      if (!params || typeof params.uri !== 'string') return;
+      const entry = memoryMapPanels.get(params.uri);
+      if (!entry) return;
+      safePostTo(entry, { type: 'elaborating', state: false });
+    }),
+  );
   try {
-    await client.start();
+    await languageClient.start();
     outputChannel?.info(`LSP started via ${python}`);
     signalClientReady();
-
-    // Server-pushed "tree changed" — metadata-only payload (uri + version).
-    // refreshMemoryMap fetches the body only if our cached version is older.
-    // Skip when no panel is open for that URI — no point re-fetching a tree
-    // nobody is rendering.
-    lifecycleDisposables.push(
-      client.onNotification('rdl/elaboratedTreeChanged', (params: { uri: string; version: number }) => {
-        if (!params || typeof params.uri !== 'string') return;
-        const entry = memoryMapPanels.get(params.uri);
-        if (!entry) return;
-        // If we already have this exact version, the request would round-trip
-        // for no benefit; skip even the request.
-        if (entry.lastTree?.version === params.version) return;
-        refreshMemoryMap(params.uri).catch(err =>
-          outputChannel?.warn(`refresh on push failed: ${err}`),
-        );
-      }),
-    );
-
-    // Re-elaborate started/finished — drives the viewer's "re-elaborating"
-    // banner so the user knows the LSP is working on a fresh tree while the
-    // existing one stays interactive. Fired only when the LSP actually runs
-    // a full pass (the buffer-equality skip in _full_pass_async never fires
-    // these), so the banner doesn't blink on no-op didChanges.
-    lifecycleDisposables.push(
-      client.onNotification('rdl/elaborationStarted', (params: { uri: string }) => {
-        if (!params || typeof params.uri !== 'string') return;
-        const entry = memoryMapPanels.get(params.uri);
-        if (!entry) return;
-        safePostTo(entry, { type: 'elaborating', state: true });
-      }),
-    );
-    lifecycleDisposables.push(
-      client.onNotification('rdl/elaborationFinished', (params: { uri: string }) => {
-        if (!params || typeof params.uri !== 'string') return;
-        const entry = memoryMapPanels.get(params.uri);
-        if (!entry) return;
-        safePostTo(entry, { type: 'elaborating', state: false });
-      }),
-    );
   } catch (err) {
     outputChannel?.error(`Failed to start LSP: ${err}`);
     showRestartBanner();
@@ -421,11 +409,6 @@ async function startServer(context: vscode.ExtensionContext): Promise<void> {
 // tracked outside startServer so restartServer can dispose
 // the prior lifecycle aggregate before standing up a fresh one.
 let clientLifecycleDisposable: vscode.Disposable | undefined;
-// tracked outside startServer to ensure proper disposal
-// across restartServer cycles. createFileSystemWatcher leaks the
-// inotify/fd handle if not disposed.
-let lspFileWatcher: vscode.FileSystemWatcher | undefined;
-
 async function restartServer(context: vscode.ExtensionContext): Promise<void> {
   // User-initiated restart resets the supervisor's crash budget — the user
   // presumably fixed whatever was causing the crashes.
@@ -658,12 +641,16 @@ function safePostTo(entry: PanelEntry, message: unknown): void {
 // ---------------------------------------------------------------------------
 
 type WebviewMessage =
+  | { type: 'refresh' }
   | { type: 'reveal'; source: SourceLoc; explicit?: boolean }
   | { type: 'copy'; text: string; label?: string }
   | { type: 'expandNode'; version: number; nodeId: string };
 
 async function handleWebviewMessage(msg: WebviewMessage, panelUri: string): Promise<void> {
-  if (msg.type === 'reveal') {
+  if (msg.type === 'refresh') {
+    await clientReady;
+    await refreshMemoryMap(panelUri);
+  } else if (msg.type === 'reveal') {
     if (
       !msg.explicit &&
       !vscode.workspace
@@ -676,13 +663,17 @@ async function handleWebviewMessage(msg: WebviewMessage, panelUri: string): Prom
     const label = msg.label || 'value';
     vscode.window.setStatusBarMessage(`Copied ${label}: ${msg.text}`, 2_000);
   } else if (msg.type === 'expandNode') {
-    if (!client) return;
     const entry = memoryMapPanels.get(panelUri);
     if (!entry) return;
     try {
+      const tree = entry.lastTree;
+      if (!client?.isRunning() || !tree
+          || entry.treeSession !== serverSession || entry.viewerVersion !== msg.version) {
+        throw new Error('The memory map is being refreshed.');
+      }
       const reg = await client.sendRequest<unknown>('rdl/expandNode', {
         uri: panelUri,
-        version: msg.version,
+        version: tree.version,
         nodeId: msg.nodeId,
       });
       // Server returns a soft `{outdated: true}` sentinel when the version
@@ -789,7 +780,7 @@ async function revealLocation(loc: SourceLoc): Promise<void> {
 
 async function refreshMemoryMap(uri: string): Promise<void> {
   const entry = memoryMapPanels.get(uri);
-  if (!entry || !client) return;
+  if (!entry) return;
   // Coalesce concurrent calls AND queue exactly one follow-up. Pre-fix
   // the inflight guard alone silently dropped any version notification
   // that arrived during an in-flight fetch, leaving the viewer one
@@ -826,13 +817,15 @@ async function refreshMemoryMap(uri: string): Promise<void> {
 }
 
 async function doRefreshMemoryMap(uri: string, entry: PanelEntry): Promise<void> {
-  if (!client) return;
+  const session = serverSession;
   try {
-    const sinceVersion = entry.lastTree?.version;
+    if (!client?.isRunning()) throw new Error('SystemRDL language server is unavailable.');
+    const sinceVersion = entry.treeSession === session ? entry.lastTree?.version : undefined;
     const reply = await client.sendRequest<ElaboratedTree>('rdl/elaboratedTree', {
       uri,
       ...(sinceVersion !== undefined ? { sinceVersion } : {}),
     });
+    if (session !== serverSession) return;
     if (reply.unchanged) {
       // Cached version still current — keep the existing tree, but refresh
       // status-bar diagnostics counters since those track LSP-published diags
@@ -841,8 +834,13 @@ async function doRefreshMemoryMap(uri: string, entry: PanelEntry): Promise<void>
       if (active === uri && entry.lastTree) updateStatusBar(entry.lastTree, uri);
       return;
     }
-    safePostTo(entry, { type: 'tree', tree: reply });
+    // A restarted server can report version 0 while reopening documents.
+    // Keep the existing view until the new session finishes a compile.
+    if (reply.version === 0 && !reply.stale && reply.roots.length === 0) return;
+    entry.viewerVersion = (entry.viewerVersion ?? 0) + 1;
+    safePostTo(entry, { type: 'tree', tree: { ...reply, version: entry.viewerVersion } });
     entry.lastTree = reply;
+    entry.treeSession = session;
     // P13: hydrate the per-panel cache so updateStatusBar doesn't
     // recompute O(N) every tab switch / diag debounce tick.
     entry.cachedRegCount = countRegs(reply.roots);
@@ -851,10 +849,7 @@ async function doRefreshMemoryMap(uri: string, entry: PanelEntry): Promise<void>
     if (active === uri) updateStatusBar(reply, uri);
   } catch (err) {
     outputChannel?.error(`rdl/elaboratedTree failed: ${err}`);
-    safePostTo(entry, {
-      type: 'error',
-      message: `Could not fetch elaborated tree: ${err}`,
-    });
+    if (!entry.lastTree) safePostTo(entry, { type: 'error', message: String(err) });
   }
 }
 
@@ -885,7 +880,7 @@ function updateStatusBar(tree: ElaboratedTree, uri: string): void {
 
   statusBarItem.text = `$(circuit-board) ${total} reg${total === 1 ? '' : 's'} · ${rootNames}${stale}${diag}`;
   statusBarItem.tooltip = stale
-    ? 'Memory map showing last good elaboration · current parse failed. Click to open viewer.'
+    ? 'Memory map may be incomplete or out of date. See Problems for details.'
     : `Memory map · ${rootNames} · click to open`;
   statusBarItem.show();
 }
@@ -1048,6 +1043,7 @@ function renderViewerHtml(
     const cursorListeners = new Set();
     const elaboratingListeners = new Set();
     let pendingTree = null;
+    let treeRequest = null;
     let elaboratingState = false;
     // per-(version,nodeId) resolvers for the lazy expandNode
     // round-trip. Pre-T4-A keyed on nodeId only — rapid clicks and
@@ -1064,7 +1060,12 @@ function renderViewerHtml(
       const m = e.data;
       if (m && m.type === 'tree') {
         pendingTree = m.tree;
+        treeRequest?.resolve(m.tree);
+        treeRequest = null;
         updaters.forEach(cb => cb(m.tree));
+      } else if (m && m.type === 'error') {
+        treeRequest?.reject(new Error(m.message));
+        treeRequest = null;
       } else if (m && m.type === 'cursor') {
         cursorListeners.forEach(cb => cb(m.line));
       } else if (m && m.type === 'elaborating') {
@@ -1088,14 +1089,11 @@ function renderViewerHtml(
     });
 
     const transport = {
-      // The host pushes the initial tree via the same 'tree' postMessage.
-      // We resolve getTree() on the first one — if the host has already
-      // sent it (cached pendingTree) we return immediately.
       getTree() {
         if (pendingTree) return Promise.resolve(pendingTree);
-        return new Promise(resolve => {
-          const off = (tree) => { updaters.delete(off); resolve(tree); };
-          updaters.add(off);
+        return new Promise((resolve, reject) => {
+          treeRequest = { resolve, reject };
+          vscode.postMessage({ type: 'refresh' });
         });
       },
       onTreeUpdate(cb) { updaters.add(cb); return () => updaters.delete(cb); },

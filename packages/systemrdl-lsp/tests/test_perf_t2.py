@@ -468,3 +468,81 @@ def test_full_pass_elaborates_on_real_edit(server_state, tmp_path):
     _run(full_pass(uri, renamed))
     v2 = state.cache.get(uri).version
     assert v2 == v1 + 1, "rename should re-elaborate and bump version"
+
+
+def test_first_failed_compile_reports_stale_then_recovers(server_state, tmp_path):
+    from systemrdl_lsp._handlers_rdl import handle_elaborated_tree
+
+    server, state, full_pass = server_state
+    uri = (tmp_path / "main.rdl").as_uri()
+    changed = []
+    server.protocol.notify = lambda method, params: changed.append((method, params))
+
+    async def edit_and_recover():
+        await full_pass(uri, SIMPLE_RDL.replace("} CTRL", "}"))
+        broken = await handle_elaborated_tree(state, {"uri": uri})
+        assert broken["stale"] and not broken["roots"]
+        assert ("rdl/elaboratedTreeChanged", {"uri": uri, "version": broken["version"]}) in changed
+
+        await full_pass(uri, SIMPLE_RDL)
+        fixed = await handle_elaborated_tree(
+            state, {"uri": uri, "sinceVersion": broken["version"]}
+        )
+        assert not fixed["stale"]
+        assert fixed["version"] > broken["version"]
+        assert [root["name"] for root in fixed["roots"]] == ["top"]
+
+        await full_pass(uri, "reg library_t { field { sw=rw; hw=r; } f[0:0]; };")
+        empty = await handle_elaborated_tree(
+            state, {"uri": uri, "sinceVersion": fixed["version"]}
+        )
+        assert not empty["stale"] and not empty["roots"]
+
+    asyncio.run(edit_and_recover())
+
+
+def test_broken_addrmap_does_not_hide_valid_following_addrmap(tmp_path):
+    text = "addrmap broken { };\n" + SIMPLE_RDL
+    roots, tmp, _consumed, msgs = _roots(text, tmp_path)
+    try:
+        assert msgs
+        assert [root.top.inst_name for root in roots] == ["top"]
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def test_watched_include_fix_recovers_initially_broken_consumer(server_state, tmp_path):
+    from lsprotocol.types import (
+        WORKSPACE_DID_CHANGE_WATCHED_FILES,
+        DidChangeWatchedFilesParams,
+        FileChangeType,
+        FileEvent,
+    )
+
+    server, state, full_pass = server_state
+    include = tmp_path / "types.rdl"
+    include.write_text("reg t_r { field { sw=rw; hw=r; } f[0:0] };")
+    main_uri = (tmp_path / "main.rdl").as_uri()
+    main_text = '`include "types.rdl"\naddrmap top { t_r CTRL @ 0; };'
+    state.test_open_buffers = {main_uri: main_text}
+    watched = server.protocol.fm.features[WORKSPACE_DID_CHANGE_WATCHED_FILES]
+
+    async def repair():
+        await full_pass(main_uri, main_text)
+        assert main_uri in state.stale_uris
+        assert include.as_uri() in state.include_graph[main_uri]
+
+        include.write_text("reg t_r { field { sw=rw; hw=r; } f[0:0]; };")
+        watched(DidChangeWatchedFilesParams(changes=[
+            FileEvent(uri=include.as_uri(), type=FileChangeType.Changed)
+        ]))
+        passes = [
+            task for task in asyncio.all_tasks()
+            if task.get_coro().__name__ == "_full_pass_async"
+        ]
+        assert len(passes) == 1
+        await asyncio.wait_for(passes[0], timeout=5)
+        assert main_uri not in state.stale_uris
+        assert state.cache.get(main_uri).roots
+
+    asyncio.run(repair())

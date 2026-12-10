@@ -492,10 +492,12 @@ def _compile_text(
         tmp_path = pathlib.Path(tf.name)
 
     roots: list[RootNode] = []
+    included_files: set[pathlib.Path] = set()
     try:
         compiler = RDLCompiler(**compiler_kwargs)
         missing_regblock_udps: set[str] = set()
-        while True:
+
+        def compile_sources(target: RDLCompiler) -> None:
             udp_path: pathlib.Path | None = None
             try:
                 if missing_regblock_udps:
@@ -509,8 +511,16 @@ def _compile_text(
                     ) as udp_file:
                         udp_file.write(declarations)
                         udp_path = pathlib.Path(udp_file.name)
-                    compiler.compile_file(str(udp_path), incl_search_paths=search_paths)
-                compiler.compile_file(str(tmp_path), incl_search_paths=search_paths)
+                    target.compile_file(str(udp_path), incl_search_paths=search_paths)
+                info = target.compile_file(str(tmp_path), incl_search_paths=search_paths)
+                included_files.update(pathlib.Path(path).resolve() for path in info.included_files)
+            finally:
+                if udp_path is not None:
+                    udp_path.unlink(missing_ok=True)
+
+        while True:
+            try:
+                compile_sources(compiler)
                 break
             except RDLCompileError:
                 new_names = _unrecognized_regblock_udps(printer.captured) - missing_regblock_udps
@@ -523,32 +533,41 @@ def _compile_text(
                 printer = CapturingPrinter()
                 compiler_kwargs["message_printer"] = printer
                 compiler = RDLCompiler(**compiler_kwargs)
-            finally:
-                if udp_path is not None:
-                    udp_path.unlink(missing_ok=True)
 
-        # Enumerate every top-level addrmap definition in declaration order, then
-        # elaborate each. Per the systemrdl-compiler docstring, the compiler must
-        # be discarded if elaborate() raises — we still keep prior successful
-        # roots so a single bad addrmap doesn't blank the viewer.
+        # Failed elaboration poisons the compiler. Rebuild its definitions
+        # before attempting the next independent root.
         addrmap_names = [
             name for name, comp in compiler.root.comp_defs.items()
             if isinstance(comp, Addrmap)
         ]
+        rebuild_compiler = False
         for name in addrmap_names:
+            if rebuild_compiler:
+                # Recompiling the same source can emit the same parse warnings.
+                # Keep only diagnostics from elaboration on subsequent passes.
+                compiler = RDLCompiler(**compiler_kwargs)
+                previous_count = len(printer.captured)
+                compile_sources(compiler)
+                del printer.captured[previous_count:]
             try:
                 roots.append(compiler.elaborate(top_def_name=name))
+                rebuild_compiler = False
             except RDLCompileError:
-                # Diagnostics for the failure are already in the printer.
-                continue
+                rebuild_compiler = True
             except Exception:
                 logger.exception("elaborate failed for top_def_name=%r", name)
-                continue
+                printer.captured.append((
+                    Severity.ERROR, f"Internal error elaborating '{name}'",
+                    _SimpleRef(original_path, 1, 1, 1),
+                ))
+                rebuild_compiler = True
     except RDLCompileError:
         roots = []
     except Exception as exc:  # defensive: never crash the server
         logger.exception("unexpected error while compiling %s", original_path)
-        printer.captured.append((Severity.ERROR, f"internal: {exc}", None))
+        printer.captured.append((
+            Severity.ERROR, f"internal: {exc}", _SimpleRef(original_path, 1, 1, 1),
+        ))
         roots = []
 
     # Snapshot diagnostics while the temp file is still on disk — line/col are lazy.
@@ -557,7 +576,7 @@ def _compile_text(
         CompilerMessage.from_compiler(sev, msg_text, src_ref, translate)
         for sev, msg_text, src_ref in printer.captured
     ]
-    consumed = _harvest_consumed_files(roots, printer.captured, tmp_path)
+    consumed = included_files | _harvest_consumed_files(roots, printer.captured, tmp_path)
     # Build the index AND pre-serialize the spine envelope here. In the
     # pool path this all happens in the worker process — no GIL contention
     # with the main process, so other URIs stay unblocked while a 25k-reg

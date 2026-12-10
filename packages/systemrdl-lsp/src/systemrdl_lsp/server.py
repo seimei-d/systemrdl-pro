@@ -37,11 +37,14 @@ from lsprotocol.types import (
     TEXT_DOCUMENT_DID_OPEN,
     TEXT_DOCUMENT_DID_SAVE,
     WORKSPACE_DID_CHANGE_CONFIGURATION,
+    WORKSPACE_DID_CHANGE_WATCHED_FILES,
     DidChangeConfigurationParams,
     DidChangeTextDocumentParams,
+    DidChangeWatchedFilesParams,
     DidCloseTextDocumentParams,
     DidOpenTextDocumentParams,
     DidSaveTextDocumentParams,
+    FileChangeType,
     InitializedParams,
 )
 from pygls.lsp.server import LanguageServer
@@ -316,7 +319,9 @@ def build_server() -> LanguageServer:
         cached.serialized = None
         return cached.version
 
-    def _update_include_graph(uri: str, consumed_files: set[pathlib.Path]) -> None:
+    def _update_include_graph(
+        uri: str, consumed_files: set[pathlib.Path], *, preserve_existing: bool,
+    ) -> None:
         """Refresh forward + reverse include maps for ``uri`` (T2-A).
 
         Replaces this URI's includee set with the freshly observed
@@ -331,6 +336,8 @@ def build_server() -> LanguageServer:
             except Exception:
                 continue
         old_includees = state.include_graph.get(uri, set())
+        if preserve_existing:
+            new_includees.update(old_includees)
         state.include_graph[uri] = new_includees
         for stale in old_includees - new_includees:
             includers = state.includee_to_includers.get(stale)
@@ -347,7 +354,7 @@ def build_server() -> LanguageServer:
         buffer_text: str,
         messages: list[CompilerMessage],
         roots: list[RootNode],
-        tmp_path: pathlib.Path,
+        tmp_path: pathlib.Path | None,
         consumed_files: set[pathlib.Path],
         precomputed_conflicts: list[CompilerMessage] | None = None,
         precomputed_fingerprint: str | None = None,
@@ -356,16 +363,15 @@ def build_server() -> LanguageServer:
     ) -> bool:
         """Apply elaborate output to cache + diagnostics + viewer notification.
 
-        Returns ``True`` when the AST genuinely changed (cascade-trigger
-        consumers via reverse-dep map). ``False`` on semantic no-op
-        (fingerprint match) or parse failure.
+        Returns whether to recompile consumers via the reverse include graph.
 
         Optional ``precomputed_*`` kwargs let callers hoist the heavy
         post-compile tree walks off the asyncio loop.
         """
         version_after: int | None = None
         ast_changed = False
-        if roots:
+        positions_changed = False
+        if roots and tmp_path is not None:
             if precomputed_conflicts is not None:
                 conflicts = precomputed_conflicts
             else:
@@ -376,19 +382,10 @@ def build_server() -> LanguageServer:
                     conflicts = []
             messages = list(messages) + conflicts
 
-            # ``has_errors`` covers BOTH compile/parse errors AND post-
-            # elaborate conflict diagnostics (address overlaps, alias
-            # collisions, …). The compiler can elaborate a tree
-            # successfully and still emit semantic ERROR severity for
-            # things like duplicate addresses. The viewer needs to know:
-            # field-reported as "alias и main с одинаковым адресом —  # noqa: RUF003
-            # в Problems error, в webview ничего". We re-use the
-            # ``stale_uris`` set + envelope ``stale`` flag for this
-            # signal; the bar text on the viewer side already reads
-            # broadly enough ("Showing last good elaboration · current
-            # parse failed" → would benefit from rewording but that's
-            # extension-side).
-            has_errors = any(m.severity == Severity.ERROR for m in messages)
+        # Both compiler errors and address conflicts are visible in the viewer.
+        has_errors = any(m.severity >= Severity.ERROR for m in messages)
+        _update_include_graph(uri, consumed_files, preserve_existing=has_errors)
+        if roots:
             new_fp = (
                 precomputed_fingerprint
                 if precomputed_fingerprint is not None
@@ -422,26 +419,8 @@ def build_server() -> LanguageServer:
                 bumped = _apply_stale_transition(uri, old, has_errors)
                 if bumped is not None:
                     version_after = bumped
-                _update_include_graph(uri, consumed_files)
-                logger.warning(
-                    "[REFRESH] fingerprint-match: swapped roots, firing refreshes for %s",
-                    uri,
-                )
-                for refresh in (
-                    server.workspace_code_lens_refresh_async,
-                    server.workspace_inlay_hint_refresh_async,
-                    server.workspace_semantic_tokens_refresh_async,
-                    server.workspace_diagnostic_refresh_async,
-                ):
-                    async def _run(fn=refresh):
-                        try:
-                            await asyncio.wait_for(fn(None), timeout=5.0)
-                            logger.debug("[REFRESH] %s ack'd", fn.__name__)
-                        except asyncio.TimeoutError:
-                            logger.warning("[REFRESH] %s timed out", fn.__name__)
-                        except Exception as exc:
-                            logger.warning("[REFRESH] %s failed: %s", fn.__name__, exc)
-                    asyncio.create_task(_run())
+                    ast_changed = True
+                positions_changed = True
             else:
                 # Cache takes ownership of the temp file (it backs lazy
                 # src_ref reads for hover/documentSymbol). Old entry's
@@ -467,46 +446,30 @@ def build_server() -> LanguageServer:
                     state.stale_uris.discard(uri)
                 cached = state.cache.get(uri)
                 version_after = cached.version if cached is not None else None
-                _update_include_graph(uri, consumed_files)
                 ast_changed = True
         else:
-            # Parse failed OR library file (no top-level addrmap). Both
-            # produce empty roots; tell them apart by looking for ERROR
-            # severity in messages.
-            #
-            # Library files (T2-A): we don't have an AST to fingerprint,
-            # so we conservatively cascade to every open consumer. The
-            # consumer-side buffer-equality + fingerprint short-circuits
-            # absorb redundant work when the includee edit was a no-op
-            # (whitespace, comment).
-            #
-            # Parse failure (D7): keep the previous cache entry intact
-            # so hover/symbol still answer; mark stale so the next valid
-            # buffer triggers a real re-elaborate. Skip cascade — we
-            # don't want to ripple a known-broken state to consumers.
-            tmp_path.unlink(missing_ok=True)
-            had_error = any(m.severity == Severity.ERROR for m in messages)
-            if had_error:
-                # Tell open consumers to re-elaborate. They'll likely
-                # fail too (broken includee → broken consumer parse),
-                # which surfaces the stale-bar on every dependent
-                # tab — without this, only the file the user typed
-                # in shows stale, the consumers stay rendering their
-                # last good tree with no visible warning.
+            # Keep the last usable tree through a failed parse. An empty
+            # result still gets a version once compilation has completed.
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+            old = state.cache.get(uri)
+            if has_errors and old is not None:
+                version_after = _apply_stale_transition(uri, old, True)
+                # Propagate the first failure without repeatedly retriggering
+                # dependents if a broken include graph contains a cycle.
+                ast_changed = version_after is not None
+            elif old is None or old.roots:
+                state.cache.put(uri, [], buffer_text)
+                cached = state.cache.get(uri)
+                if has_errors:
+                    state.stale_uris.add(uri)
+                else:
+                    state.stale_uris.discard(uri)
+                version_after = cached.version if cached is not None else None
                 ast_changed = True
-                prior_cached = state.cache.get(uri)
-                if prior_cached is not None:
-                    # stale F → T transition through the
-                    # central helper. Originally inlined here as
-                    # 9 lines of state-machine boilerplate.
-                    bumped = _apply_stale_transition(uri, prior_cached, True)
-                    if bumped is not None:
-                        version_after = bumped
             else:
-                # Library file: refresh the includee graph from this
-                # buffer's perspective (it may itself include other
-                # files) and signal cascade so open consumers re-pick.
-                _update_include_graph(uri, consumed_files)
+                old.text = buffer_text
+                version_after = _apply_stale_transition(uri, old, False)
                 ast_changed = True
         previously_affected = state.diag_affected.get(uri, set())
         state.diag_affected[uri] = _publish_diagnostics(
@@ -525,22 +488,33 @@ def build_server() -> LanguageServer:
                 )
             except Exception:
                 logger.debug("could not send elaboratedTreeChanged notification", exc_info=True)
-            logger.debug("[REFRESH] real-change path: firing refreshes for %s", uri)
-            for refresh in (
-                server.workspace_code_lens_refresh_async,
-                server.workspace_inlay_hint_refresh_async,
-                server.workspace_semantic_tokens_refresh_async,
-                server.workspace_diagnostic_refresh_async,
-            ):
-                async def _run(fn=refresh):
-                    try:
-                        await fn(None)
-                        logger.debug("[REFRESH] %s ack'd", fn.__name__)
-                    except Exception as exc:
-                        logger.debug("[REFRESH] %s failed: %s", fn.__name__, exc)
-                asyncio.create_task(_run())
-
+        if positions_changed or version_after is not None:
+            _refresh_editor_features()
         return ast_changed
+
+    def _refresh_editor_features() -> None:
+        try:
+            workspace_caps = server.client_capabilities.workspace
+        except (AttributeError, RuntimeError):
+            return
+        if workspace_caps is None:
+            return
+        for capability, refresh in (
+            (workspace_caps.code_lens, server.workspace_code_lens_refresh_async),
+            (workspace_caps.inlay_hint, server.workspace_inlay_hint_refresh_async),
+            (workspace_caps.semantic_tokens, server.workspace_semantic_tokens_refresh_async),
+            (workspace_caps.diagnostics, server.workspace_diagnostic_refresh_async),
+        ):
+            if capability is None or not capability.refresh_support:
+                continue
+
+            async def _run(fn=refresh):
+                try:
+                    await asyncio.wait_for(fn(None), timeout=5.0)
+                except Exception:
+                    logger.debug("editor refresh failed: %s", fn.__name__, exc_info=True)
+
+            asyncio.create_task(_run())
 
     def _check_perl_pre_flight(buffer_text: str) -> None:
         """One-shot warning when source uses ``<%`` markers but ``perl`` is missing.
@@ -607,11 +581,13 @@ def build_server() -> LanguageServer:
         either AST-changes (triggering its own consumers — finite
         DAG) or fingerprint-skips (no further cascade).
         """
-        deps = state.includee_to_includers.get(changed_uri)
-        if not deps:
-            return
-        for dep_uri in tuple(deps):
-            if dep_uri == changed_uri or not _is_open(dep_uri):
+        _recompile_includers(
+            state.includee_to_includers.get(changed_uri, set()) - {changed_uri}
+        )
+
+    def _recompile_includers(uris: set[str]) -> None:
+        for dep_uri in uris:
+            if not _is_open(dep_uri):
                 continue
             dep_text = _read_buffer(dep_uri)
             if dep_text is None:
@@ -807,10 +783,10 @@ def build_server() -> LanguageServer:
             # we don't loop forever on a deterministically broken
             # input.
             recovery_attempted = False
-            timeout_hit = False
-            unexpected_exc = False
+            failure_message: str | None = None
             broken_pool_excs = (BrokenProcessPool, BrokenPipeError, EOFError)
             while True:
+                attempt_pool = state.elaborate_pool
                 try:
                     using_pool, fut, pool_fut = _submit_compile()
                 except broken_pool_excs as exc:
@@ -819,15 +795,16 @@ def build_server() -> LanguageServer:
                             "elaborate pool stuck broken after recovery; "
                             "giving up on %s", uri,
                         )
-                        _emit_elaboration_finished(uri)
-                        return
+                        failure_message = "Elaboration worker stopped unexpectedly."
+                        break
                     recovery_attempted = True
                     logger.warning(
                         "elaborate pool broken at submit (%s: %s); respawning",
                         type(exc).__name__, exc,
                     )
-                    _shutdown_elaborate_pool()
-                    _ensure_elaborate_pool()
+                    if state.elaborate_pool is attempt_pool:
+                        _shutdown_elaborate_pool()
+                        _ensure_elaborate_pool()
                     continue
                 try:
                     raw_result = await asyncio.wait_for(
@@ -873,7 +850,9 @@ def build_server() -> LanguageServer:
                     # otherwise inherit a stale spinner state from
                     # the persisted webview). Re-raise so the
                     # cancellation propagates to whatever requested it.
-                    _register_late_cleanup(pool_fut)
+                    if pool_fut is not None:
+                        pool_fut.cancel()
+                    _register_late_cleanup(pool_fut if pool_fut is not None else fut)
                     if started_notified:
                         _emit_elaboration_finished(uri)
                     raise
@@ -883,119 +862,40 @@ def build_server() -> LanguageServer:
                             "elaborate pool dead after recovery attempt; "
                             "elaborate failing on %s", uri,
                         )
-                        _emit_elaboration_finished(uri)
-                        return
+                        failure_message = "Elaboration worker stopped unexpectedly."
+                        break
                     recovery_attempted = True
                     logger.warning(
                         "elaborate pool broken in flight (%s: %s); respawning + retry",
                         type(exc).__name__, exc,
                     )
-                    _shutdown_elaborate_pool()
-                    _ensure_elaborate_pool()
+                    if state.elaborate_pool is attempt_pool:
+                        _shutdown_elaborate_pool()
+                        _ensure_elaborate_pool()
                     continue
                 except asyncio.TimeoutError:
-                    timeout_hit = True
+                    _register_late_cleanup(pool_fut if pool_fut is not None else fut)
+                    failure_message = (
+                        f"Elaboration exceeded {state.elaboration_timeout_s:.0f}s. "
+                        "For large designs, adjust systemrdl-pro.elaborationTimeoutMs."
+                    )
+                    logger.warning("%s: %s", uri, failure_message)
                     break
                 except Exception:
                     logger.exception(
                         "unexpected error during async full-pass for %s", uri
                     )
-                    unexpected_exc = True
+                    failure_message = "Elaboration failed internally. See the SystemRDL Pro output."
                     break
-            if timeout_hit:
-                logger.warning(
-                    "elaborate timeout on %s after %.0fs; keeping last-good",
-                    uri, state.elaboration_timeout_s,
-                )
-
-                def _drop_late_result(f: Any) -> None:
-                    # The future may raise (compile error → no tmp produced)
-                    # or be cancelled. We need to unlink the late tmp only
-                    # when it actually exists. ``except BaseException``
-                    # catches CancelledError on shutdown and any
-                    # KeyboardInterrupt; the unlink is a fire-and-forget
-                    # cleanup that must never escape this callback.
-                    #
-                    # T3: result shape depends on which executor produced
-                    # it. ThreadPoolExecutor path returns the raw 4-tuple;
-                    # ProcessPoolExecutor path returns a zlib+pickle bytes
-                    # blob and the embedded tmp path lives inside the
-                    # decompressed pickle. Detect by type so this works
-                    # whichever path the timeout fired against.
-                    try:
-                        result = f.result()
-                    except BaseException:
-                        return
-                    if isinstance(result, (bytes, bytearray)):
-                        try:
-                            decoded = _decompress_compile_result(result)
-                        except Exception:
-                            logger.debug(
-                                "late-result decompress failed", exc_info=True,
-                            )
-                            return
-                        late_tmp = decoded[2] if len(decoded) >= 3 else None
-                    else:
-                        late_tmp = result[2] if len(result) >= 3 else None
-                    if late_tmp is None:
-                        return
-                    try:
-                        late_tmp.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-
-                # asyncio.shield()'s result is an asyncio Future; the
-                # original concurrent.futures Future from the pool is
-                # in pool_fut. Attach to whichever is the underlying
-                # work-tracking handle so the cleanup fires when the
-                # subprocess actually completes (not when the shielded
-                # asyncio handle thinks it did).
-                if pool_fut is not None:
-                    pool_fut.add_done_callback(_drop_late_result)
-                else:
-                    fut.add_done_callback(_drop_late_result)
-                cached_for_timeout = state.cache.get(uri)
-                if cached_for_timeout is not None:
-                    bumped = _apply_stale_transition(
-                        uri, cached_for_timeout, True,
-                    )
-                    if bumped is not None:
-                        try:
-                            server.protocol.notify(
-                                "rdl/elaboratedTreeChanged",
-                                {"uri": uri, "version": bumped},
-                            )
-                        except Exception:
-                            logger.debug(
-                                "stale-state notify failed (timeout)",
-                                exc_info=True,
-                            )
+            if failure_message is not None:
                 try:
                     target_path = _uri_to_path(uri)
-                except ValueError:
+                    message = CompilerMessage(
+                        Severity.ERROR, failure_message, target_path, 1, 1, 1,
+                    )
+                    _apply_compile_result(uri, buffer_text, [message], [], None, set())
+                finally:
                     _emit_elaboration_finished(uri)
-                    return
-                timeout_msg = CompilerMessage(
-                    severity=Severity.ERROR,
-                    text=(
-                        f"systemrdl-lsp: elaborate exceeded {state.elaboration_timeout_s:.0f}s — "
-                        "viewer is showing last-good tree. Increase the cap with "
-                        "systemrdl-pro.elaborationTimeoutMs if your design legitimately "
-                        "needs longer."
-                    ),
-                    file_path=target_path,
-                    line_1b=1,
-                    col_start_1b=1,
-                    col_end_1b=1,
-                )
-                previously_affected = state.diag_affected.get(uri, set())
-                state.diag_affected[uri] = _publish_diagnostics(
-                    server, uri, [timeout_msg], previously_affected
-                )
-                _emit_elaboration_finished(uri)
-                return
-            if unexpected_exc:
-                _emit_elaboration_finished(uri)
                 return
             t_compile_done = time.monotonic()
             # Run conflicts + fingerprint walks off the asyncio loop so
@@ -1017,6 +917,10 @@ def build_server() -> LanguageServer:
                     precomputed_conflicts, precomputed_fp = await asyncio.to_thread(
                         _heavy_walks
                     )
+                except asyncio.CancelledError:
+                    tmp_path.unlink(missing_ok=True)
+                    _emit_elaboration_finished(uri)
+                    raise
                 except Exception:
                     logger.debug("post-compile walks failed", exc_info=True)
             t_apply_start = time.monotonic()
@@ -1149,7 +1053,8 @@ def build_server() -> LanguageServer:
         try:
             await _full_pass_async(uri, _read_buffer(uri))
         finally:
-            state.pending.pop(uri, None)
+            if state.pending.get(uri) is asyncio.current_task():
+                state.pending.pop(uri, None)
 
     def _supports_workspace_configuration() -> bool:
         try:
@@ -1357,16 +1262,6 @@ def build_server() -> LanguageServer:
         existing = state.pending.get(uri)
         if existing is not None:
             existing.cancel()
-        # Cascade cancellation into the pool worker if the previous
-        # elaborate hadn't started yet — at least frees a queued slot.
-        # Workers already running keep going (Python's ProcessPool can't
-        # safely kill them), but the awaiter is dropped on parent cancel.
-        prev_pool_fut = state.inflight_pool_futures.pop(uri, None)
-        if prev_pool_fut is not None:
-            try:
-                prev_pool_fut.cancel()
-            except Exception:
-                pass
         state.pending[uri] = asyncio.ensure_future(_debounced_full_pass(uri))
 
     @server.feature(TEXT_DOCUMENT_DID_CLOSE)
@@ -1428,14 +1323,21 @@ def build_server() -> LanguageServer:
             except Exception:
                 logger.debug("pool drain failed", exc_info=True)
 
-    @server.feature("workspace/didChangeWatchedFiles")
-    def _on_watched_files_changed(_ls: LanguageServer, _params: Any) -> None:
-        # VSCode fires this notification whenever any tracked file changes
-        # on disk. We don't react to disk changes (the include cascade
-        # already covers cross-file invalidation through the buffer-edit
-        # path), but pygls 2.x logs an [WARNING] for every unhandled
-        # notification. Empty handler suppresses the noise.
-        return None
+    @server.feature(WORKSPACE_DID_CHANGE_WATCHED_FILES)
+    def _on_watched_files_changed(
+        _ls: LanguageServer, params: DidChangeWatchedFilesParams,
+    ) -> None:
+        affected: set[str] = set()
+        for change in params.changes:
+            try:
+                changed_uri = _path_to_uri(_uri_to_path(change.uri).resolve())
+            except (OSError, ValueError):
+                continue
+            affected.update(state.includee_to_includers.get(changed_uri, set()))
+            if change.type == FileChangeType.Created:
+                # Missing include paths have no resolved graph edge yet.
+                affected.update(state.stale_uris)
+        _recompile_includers(affected)
 
     @server.feature(WORKSPACE_DID_CHANGE_CONFIGURATION)
     def _on_config_change(
